@@ -32,8 +32,8 @@ After changing extensions in an active Pi session, run:
   - `find`
   - `ls`
   - user `!` commands
-- `cwd-skills` — injects skills from `<cwd>/.skills/`, including SSH remote cwd.
-- `list-skills` — adds `/skills` command for loaded skills and `.skills/` skills.
+- `cwd-skills` — in SSH mode, injects skills from the remote `<cwd>/.agents/skills/` (pi loads local `.agents/skills/` itself).
+- `list-skills` — adds `/skills` command for loaded skills, plus remote `.agents/skills/` in SSH mode.
 - `web-tools` — adds web tools backed by SearXNG, fetch, and local Firecrawl:
   - `web_search`
   - `fetch_url`
