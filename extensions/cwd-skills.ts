@@ -1,73 +1,52 @@
 /**
- * CWD Skills — Load skills from the remote `<cwd>/.agents/skills/` in SSH mode
+ * CWD Skills — Register the remote `<cwd>/.agents/skills/` as pi skills in SSH mode
  *
- * Pi's resource loader already discovers `.agents/skills/` locally (for
- * trusted projects), but it reads with Node.js `fs`, so in SSH mode it sees the
- * local machine instead of the remote one. This extension fills that gap: when
- * the ssh extension is active, it reads `<remote cwd>/.agents/skills/<name>/SKILL.md`
- * over SSH and injects the content into the system prompt.
+ * Pi's resource loader discovers `.agents/skills/` locally, but it reads with
+ * Node.js `fs`, so in SSH mode it never sees the remote machine. This extension
+ * copies every remote `<remoteCwd>/.agents/skills/<name>/SKILL.md` into a local
+ * mirror (created by the ssh extension) and returns it from `resources_discover`.
+ * Pi then treats them as ordinary skills: they show in `/skills`, work with
+ * `/skill:name`, and the model loads them on demand.
+ *
+ * Only SKILL.md files are mirrored. When the model reads a skill's supporting
+ * files by path, the ssh extension maps the mirror path back to the remote
+ * `.agents/skills/` directory, so those files are read from the remote host.
  *
  * In local mode it does nothing; pi's native loader handles `.agents/skills/`.
  *
- * ## Skill directory layout
- *
- * ```
- * .agents/skills/
- * ├── my-skill/
- * │   └── SKILL.md
- * └── another-skill/
- *     └── SKILL.md
- * ```
- *
- * ## Why before_agent_start instead of resources_discover?
- * `resources_discover` returns paths for pi's resource loader, which reads
- * them with local `fs` and gets the local cwd, so it cannot load remote files.
- * `before_agent_start` lets us read over SSH and edit the system prompt.
- *
  * ## Related extensions
  *
- * - **ssh.ts** — Provides remote tool operations; publishes SSH config
+ * - **ssh.ts** — Resolves the remote cwd, creates the mirror, maps its paths
  * - **ssh-state.ts** — Shared state module for cross-extension communication
- * - **list-skills.ts** — `/skills` command that also lists remote skills
+ * - **list-skills.ts** — `/skills` command
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
 import { getSshConfig } from "./ssh/state";
 
-const SKILLS_MARKER = "<!-- cwd-skills -->";
-let skillsInjected = false;
+const shQuote = (value: string) => `'${value.replace(/'/g, `'"'"'`)}'`;
 
 export default function (pi: ExtensionAPI) {
-  pi.on("before_agent_start", async (event) => {
-    // Inject only once per session, and skip if already present in prompt
-    if (skillsInjected) return;
-    if (event.systemPrompt.includes(SKILLS_MARKER)) return;
-
+  pi.on("resources_discover", async () => {
     const ssh = getSshConfig();
     if (!ssh) return;
 
-    const rawSkillsDir = path.join(ssh.remoteCwd, ".agents", "skills");
-    const skillsDir = JSON.stringify(rawSkillsDir);
-    // Find SKILL.md in subdirectories and read their content
-    const cmd = `test -d ${skillsDir} && while IFS= read -r f; do dir="\$(dirname "$f" | sed 's|${rawSkillsDir}/||')"; echo "=== $dir ==="; cat "$f"; echo; done < <(find ${skillsDir} \\( -name "SKILL.md" -o -name "skill.md" \\) -type f 2>/dev/null | sort)`;
-    const result = spawnSync("ssh", [ssh.remote, cmd], {
-      encoding: "utf8",
-      timeout: 10000,
-    });
+    // Refresh the mirror (also on /reload)
+    fs.rmSync(ssh.skillsCache, { recursive: true, force: true });
+    fs.mkdirSync(ssh.skillsCache, { recursive: true });
 
-    if (result.error || result.status !== 0 || !result.stdout?.trim()) {
-      return;
-    }
+    const remoteDir = shQuote(path.posix.join(ssh.remoteCwd, ".agents", "skills"));
+    const pack = spawnSync("ssh", [ssh.remote,
+      `cd ${remoteDir} 2>/dev/null || exit 0; find . -mindepth 2 -maxdepth 2 -name SKILL.md | tar -cf - -T -`],
+      { timeout: 15000, maxBuffer: 64 * 1024 * 1024 });
+    if (pack.error || pack.status !== 0 || !pack.stdout?.length) return;
 
-    skillsInjected = true;
-    const injected = `\n${SKILLS_MARKER}\n## Skills from .agents/skills/ (remote)\n\n${result.stdout.trim()}\n`;
-    return { systemPrompt: event.systemPrompt + injected };
-  });
+    const unpack = spawnSync("tar", ["-xf", "-", "-C", ssh.skillsCache], { input: pack.stdout });
+    if (unpack.status !== 0) return;
 
-  // Reset injection flag on session start (new session, reload, etc.)
-  pi.on("session_start", () => {
-    skillsInjected = false;
+    return { skillPaths: [ssh.skillsCache] };
   });
 }

@@ -8,7 +8,7 @@
  *
  * ```bash
  * pi --ssh user@host                         # uses remote $HOME
- * pi --ssh user@host:/remote/path            # uses explicit path
+ * pi --ssh user@host:/remote/path            # uses explicit path (~/ and relative paths work)
  * pissh user@host:/remote/path -p "/skills"  # single-line via wrapper script
  * ```
  *
@@ -30,6 +30,8 @@
  */
 
 import { spawn } from "node:child_process";
+import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import type {
 	BashOperations,
@@ -50,7 +52,7 @@ import {
 	createReadTool,
 	createWriteTool,
 } from "@earendil-works/pi-coding-agent";
-import { setSshConfig } from "./state";
+import { getSshConfig, setSshConfig } from "./state";
 
 function shQuote(value: string): string {
 	return `'${value.replace(/'/g, `'"'"'`)}'`;
@@ -62,6 +64,9 @@ function isWithin(base: string, candidate: string): boolean {
 
 function toRemotePath(p: string, remoteCwd: string, localCwd: string): string {
 	if (p === remoteCwd || p.startsWith(`${remoteCwd}/`)) return p;
+	// Skills are registered from a local mirror (see cwd-skills.ts); their files live remotely
+	const cache = getSshConfig()?.skillsCache;
+	if (cache && isWithin(cache, p)) return `${remoteCwd}/.agents/skills${p.slice(cache.length)}`;
 	if (isWithin(localCwd, p)) return `${remoteCwd}${p.slice(localCwd.length)}`;
 	return p;
 }
@@ -284,7 +289,7 @@ export default function (pi: ExtensionAPI) {
 	const localLs = createLsTool(localCwd);
 
 	// Resolved lazily on session_start (CLI flags not available during factory)
-	let resolvedSsh: { remote: string; remoteCwd: string } | null = null;
+	let resolvedSsh: { remote: string; remoteCwd: string; skillsCache: string } | null = null;
 
 	const getSsh = () => resolvedSsh;
 
@@ -385,15 +390,15 @@ export default function (pi: ExtensionAPI) {
 		// Resolve SSH config now that CLI flags are available
 		const arg = pi.getFlag("ssh") as string | undefined;
 		if (arg) {
-			if (arg.includes(":")) {
-				const [remote, p] = arg.split(":");
-				resolvedSsh = { remote, remoteCwd: p };
-			} else {
-				// No path given, evaluate pwd on remote
-				const remote = arg;
-				const pwd = (await sshExec(remote, "pwd")).toString().trim();
-				resolvedSsh = { remote, remoteCwd: pwd };
-			}
+			// user@host[:path]; resolve path remotely so "~/x" and relative paths become absolute
+			const sep = arg.indexOf(":");
+			const remote = sep === -1 ? arg : arg.slice(0, sep);
+			const p = sep === -1 ? "" : arg.slice(sep + 1);
+			const target = p === "" || p === "~" ? "~" : p.startsWith("~/") ? `~/${shQuote(p.slice(2))}` : shQuote(p);
+			const remoteCwd = (await sshExec(remote, `cd ${target} && pwd`)).toString().trim();
+			const skillsCache = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-ssh-skills-")));
+			resolvedSsh = { remote, remoteCwd, skillsCache };
+			process.once("exit", () => fs.rmSync(skillsCache, { recursive: true, force: true }));
 			setSshConfig(resolvedSsh); // Share with other extensions
 			ctx.ui.setStatus("ssh", ctx.ui.theme.fg("accent", `SSH: ${resolvedSsh.remote}:${resolvedSsh.remoteCwd}`));
 			ctx.ui.notify(`SSH mode: ${resolvedSsh.remote}:${resolvedSsh.remoteCwd}`, "info");

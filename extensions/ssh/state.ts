@@ -43,8 +43,10 @@ const KEY = Symbol.for("pi-ssh-config");
 export interface SshConfig {
   /** SSH target, e.g. "user@host" */
   remote: string;
-  /** Remote working directory, e.g. "/home/user/project" */
+  /** Remote working directory, always absolute, e.g. "/home/user/project" */
   remoteCwd: string;
+  /** Local mirror of the remote `<remoteCwd>/.agents/skills` SKILL.md files */
+  skillsCache: string;
 }
 
 /** Store resolved SSH config (called by ssh.ts on session_start). */
