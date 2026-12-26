@@ -1,6 +1,6 @@
 {
   "defaultProvider": "local-openai",
-  "defaultModel": "qwen3.6-27b-balanced",
-  "defaultThinkingLevel": "medium",
+  "defaultModel": "qwen",
+  "defaultThinkingLevel": "high",
   "theme": "dark"
 }

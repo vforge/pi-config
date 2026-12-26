@@ -46,8 +46,6 @@ Copy `.env.example` somewhere private or export the variables in your shell:
 ```bash
 export SEARXNG_URL=http://localhost:8080
 export FIRECRAWL_URL=http://localhost:3002
-export LLAMACPP_BASE_URL=http://localhost:1234/v1
-export LLAMACPP_API_KEY=dummy
 ```
 
 `web-tools` uses:
@@ -141,16 +139,18 @@ Use `settings.example.json` and `models.example.json` as templates for machine-l
 
 ## Model choices
 
-The default in `settings.example.json` uses a **local-first** profile (Qwen 3.6 27B via llama.cpp) for privacy and low latency:
+The default in `settings.example.json` uses a **local-first** profile (Qwen4 35B A3B via llama.cpp on `huginn.internal:8080`) for privacy and low latency:
 
 ```json
 {
   "defaultProvider": "local-openai",
-  "defaultModel": "qwen3.6-27b-balanced",
-  "defaultThinkingLevel": "medium",
+  "defaultModel": "qwen",
+  "defaultThinkingLevel": "high",
   "theme": "dark"
 }
 ```
+
+The server is defined in `models.example.json`; copy its provider entry into `~/.pi/agent/models.json`. Pi reads `baseUrl` literally, so write the full URL there. The model accepts the thinking levels `off`, `low`, `high` and `xhigh`.
 
 To switch to a **cloud-first** profile (GPT-5.5 via GitHub Copilot) for stronger reasoning and higher output limits, update `~/.pi/agent/settings.json`:
 

@@ -1,13 +1,13 @@
 {
   "providers": {
     "local-openai": {
-      "baseUrl": "${LLAMACPP_BASE_URL}",
+      "baseUrl": "http://huginn.internal:8080/v1",
       "api": "openai-completions",
-      "apiKey": "${LLAMACPP_API_KEY}",
+      "apiKey": "dummy",
       "models": [
         {
-          "id": "qwen3.6-27b-balanced",
-          "name": "Qwen 3.6 27B Balanced",
+          "id": "qwen",
+          "name": "Qwen4 35B A3B (huginn)",
           "reasoning": true,
           "input": [
             "text",
@@ -15,6 +15,13 @@
           ],
           "contextWindow": 131072,
           "maxTokens": 16384,
+          "thinkingLevelMap": {
+            "minimal": null,
+            "low": "low",
+            "medium": null,
+            "high": "high",
+            "xhigh": "xhigh"
+          },
           "cost": {
             "input": 0,
             "output": 0,
@@ -26,7 +33,16 @@
             "supportsReasoningEffort": false,
             "maxTokensField": "max_tokens",
             "requiresReasoningContentOnAssistantMessages": true,
-            "thinkingFormat": "qwen-chat-template"
+            "thinkingFormat": "chat-template",
+            "chatTemplateKwargs": {
+              "enable_thinking": {
+                "$var": "thinking.enabled"
+              },
+              "reasoning_effort": {
+                "$var": "thinking.effort",
+                "omitWhenOff": true
+              }
+            }
           }
         }
       ]
