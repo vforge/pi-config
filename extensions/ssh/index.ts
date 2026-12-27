@@ -27,12 +27,22 @@
  * The resolved SSH config ({ remote, remoteCwd }) is published via ssh-state.ts
  * so that other extensions (cwd-skills, list-skills) can detect SSH mode and
  * read files from the remote machine. See ssh-state.ts for details.
+ *
+ * ## Subagents
+ *
+ * The session started with --ssh registers this file as a required extension
+ * with pi-subagents, so every child loads it. Children get no CLI flags:
+ * foreground children share this process, background children run in a detached
+ * process that inherits its environment. The parent puts the resolved target in
+ * PI_SSH_TARGET, and children adopt it from there.
  */
 
 import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
+import { createRequire } from "node:module";
 import * as path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type {
 	BashOperations,
 	EditOperations,
@@ -51,8 +61,12 @@ import {
 	createLsTool,
 	createReadTool,
 	createWriteTool,
+	getAgentDir,
 } from "@earendil-works/pi-coding-agent";
 import { getSshConfig, setSshConfig } from "./state";
+
+/** JSON `{ remote, remoteCwd }`, inherited by subagents. */
+const TARGET_ENV = "PI_SSH_TARGET";
 
 function shQuote(value: string): string {
 	return `'${value.replace(/'/g, `'"'"'`)}'`;
@@ -74,6 +88,39 @@ function toRemotePath(p: string, remoteCwd: string, localCwd: string): string {
 function toLocalPath(p: string, remoteCwd: string, localCwd: string): string {
 	if (isWithin(remoteCwd, p)) return `${localCwd}${p.slice(remoteCwd.length)}`;
 	return p;
+}
+
+/** pi-subagents keeps run artifacts (reports, transcripts, chain files) on this machine, even in SSH mode. */
+function isSubagentArtifact(p: string, localCwd: string): boolean {
+	const tempRoot = process.env.PI_SUBAGENTS_TEMP_ROOT?.trim();
+	if (tempRoot && isWithin(path.resolve(tempRoot), p)) return true;
+	if (isWithin(path.join(localCwd, ".pi", "subagents"), p)) return true;
+	if (isWithin(path.join(getAgentDir(), "sessions"), p)) return p.split(path.sep).includes("subagent-artifacts");
+	return [os.tmpdir(), fs.realpathSync(os.tmpdir())].some((tmp) => p.startsWith(path.join(tmp, "pi-subagents-")));
+}
+
+/**
+ * Subagent launches validate directories on this machine, so a remote `cwd` aborts them. Children already
+ * start in the remote cwd: drop a `cwd` that names it, and return a reason to block what SSH mode can't honor.
+ */
+function adaptSubagentInput(input: unknown, remoteCwd: string, localCwd: string): string | undefined {
+	if (!input || typeof input !== "object") return undefined;
+	const record = input as Record<string, unknown>;
+	if (record.worktree === true || record.isolation === "worktree") {
+		return "Worktree isolation would use the local git repository, but this session works over SSH. Launch without it.";
+	}
+	if (typeof record.cwd === "string") {
+		const cwd = path.posix.resolve(remoteCwd, record.cwd);
+		if (cwd !== remoteCwd && cwd !== localCwd) {
+			return `Subagents start in ${remoteCwd} on the remote host. Omit cwd and name the directory ${cwd} in the task.`;
+		}
+		delete record.cwd;
+	}
+	for (const value of Object.values(record)) {
+		const reason = adaptSubagentInput(value, remoteCwd, localCwd);
+		if (reason) return reason;
+	}
+	return undefined;
 }
 
 function resolveLocalPath(p: string | undefined, localCwd: string): string {
@@ -276,6 +323,26 @@ function createRemoteBashOps(remote: string, remoteCwd: string, localCwd: string
 	};
 }
 
+/** Make every pi-subagents child of this session load this extension; undefined when pi-subagents is absent. */
+async function registerForSubagents(pi: ExtensionAPI, sessionId: string): Promise<{ dispose(): void } | undefined> {
+	const tool = pi.getAllTools().find((t) => t.name === "subagent");
+	if (!tool) return undefined;
+	const api = createRequire(tool.sourceInfo.path).resolve("pi-subagents/required-child-extensions");
+	const { registerRequiredChildExtensions } = await import(pathToFileURL(api).href);
+	return registerRequiredChildExtensions({
+		sessionId,
+		extensions: [{ id: "ssh", path: fileURLToPath(import.meta.url) }],
+		// External CLI agents have their own tools, which would act on this machine
+		requireForAllRunners: true,
+	});
+}
+
+function createSkillsCache(): string {
+	const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-ssh-skills-")));
+	process.once("exit", () => fs.rmSync(dir, { recursive: true, force: true }));
+	return dir;
+}
+
 export default function (pi: ExtensionAPI) {
 	pi.registerFlag("ssh", { description: "SSH remote: user@host or user@host:/path", type: "string" });
 
@@ -291,12 +358,19 @@ export default function (pi: ExtensionAPI) {
 	// Resolved lazily on session_start (CLI flags not available during factory)
 	let resolvedSsh: { remote: string; remoteCwd: string; skillsCache: string } | null = null;
 
+	let subagentRegistration: { dispose(): void } | undefined;
+	let subagentFailure: string | undefined;
+
 	const getSsh = () => resolvedSsh;
+
+	/** SSH target for a file tool call; null when the path is local. */
+	const getSshFor = (p: string | undefined) =>
+		resolvedSsh && !isSubagentArtifact(resolveLocalPath(p, localCwd), localCwd) ? resolvedSsh : null;
 
 	pi.registerTool({
 		...localRead,
 		async execute(id, params, signal, onUpdate, _ctx) {
-			const ssh = getSsh();
+			const ssh = getSshFor(params.path);
 			if (ssh) {
 				const tool = createReadTool(localCwd, {
 					operations: createRemoteReadOps(ssh.remote, ssh.remoteCwd, localCwd),
@@ -310,7 +384,7 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		...localWrite,
 		async execute(id, params, signal, onUpdate, _ctx) {
-			const ssh = getSsh();
+			const ssh = getSshFor(params.path);
 			if (ssh) {
 				const tool = createWriteTool(localCwd, {
 					operations: createRemoteWriteOps(ssh.remote, ssh.remoteCwd, localCwd),
@@ -324,7 +398,7 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		...localEdit,
 		async execute(id, params, signal, onUpdate, _ctx) {
-			const ssh = getSsh();
+			const ssh = getSshFor(params.path);
 			if (ssh) {
 				const tool = createEditTool(localCwd, {
 					operations: createRemoteEditOps(ssh.remote, ssh.remoteCwd, localCwd),
@@ -352,7 +426,7 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		...localGrep,
 		async execute(id, params, signal, onUpdate, _ctx) {
-			const ssh = getSsh();
+			const ssh = getSshFor(params.path);
 			if (ssh) return executeRemoteGrep(ssh.remote, ssh.remoteCwd, localCwd, params);
 			return localGrep.execute(id, params, signal, onUpdate);
 		},
@@ -361,7 +435,7 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		...localFind,
 		async execute(id, params, signal, onUpdate, _ctx) {
-			const ssh = getSsh();
+			const ssh = getSshFor(params.path);
 			if (ssh) {
 				const tool = createFindTool(localCwd, {
 					operations: createRemoteFindOps(ssh.remote, ssh.remoteCwd, localCwd),
@@ -375,7 +449,7 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		...localLs,
 		async execute(id, params, signal, onUpdate, _ctx) {
-			const ssh = getSsh();
+			const ssh = getSshFor(params.path);
 			if (ssh) {
 				const tool = createLsTool(localCwd, {
 					operations: createRemoteLsOps(ssh.remote, ssh.remoteCwd, localCwd),
@@ -387,8 +461,9 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
-		// Resolve SSH config now that CLI flags are available
+		// CLI flags are available from here on
 		const arg = pi.getFlag("ssh") as string | undefined;
+		const inherited = process.env[TARGET_ENV];
 		if (arg) {
 			// user@host[:path]; resolve path remotely so "~/x" and relative paths become absolute
 			const sep = arg.indexOf(":");
@@ -396,41 +471,35 @@ export default function (pi: ExtensionAPI) {
 			const p = sep === -1 ? "" : arg.slice(sep + 1);
 			const target = p === "" || p === "~" ? "~" : p.startsWith("~/") ? `~/${shQuote(p.slice(2))}` : shQuote(p);
 			const remoteCwd = (await sshExec(remote, `cd ${target} && pwd`)).toString().trim();
-			const skillsCache = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-ssh-skills-")));
-			resolvedSsh = { remote, remoteCwd, skillsCache };
-			process.once("exit", () => fs.rmSync(skillsCache, { recursive: true, force: true }));
-			setSshConfig(resolvedSsh); // Share with other extensions
+			resolvedSsh = { remote, remoteCwd, skillsCache: createSkillsCache() };
+			process.env[TARGET_ENV] = JSON.stringify({ remote, remoteCwd });
+			try {
+				subagentRegistration?.dispose();
+				subagentRegistration = await registerForSubagents(pi, ctx.sessionManager.getSessionId());
+				subagentFailure = undefined;
+			} catch (error) {
+				subagentFailure = `Subagents can't get SSH tools: ${error instanceof Error ? error.message : String(error)}`;
+				ctx.ui.notify(subagentFailure, "error");
+			}
+		} else if (inherited) {
+			// A foreground child shares its parent's process, and so its config and skills mirror
+			resolvedSsh = getSshConfig() ?? { ...JSON.parse(inherited), skillsCache: createSkillsCache() };
+		}
+		setSshConfig(resolvedSsh); // Share with other extensions
+		if (resolvedSsh) {
 			ctx.ui.setStatus("ssh", ctx.ui.theme.fg("accent", `SSH: ${resolvedSsh.remote}:${resolvedSsh.remoteCwd}`));
 			ctx.ui.notify(`SSH mode: ${resolvedSsh.remote}:${resolvedSsh.remoteCwd}`, "info");
-		} else {
-			setSshConfig(null);
 		}
 	});
 
-	// Cleanup on session end — resets resolvedSsh and clears shared state so stale
-	// SSH config does not persist across /reload or after the session finishes.
-	pi.on("session_end", async (_event, ctx) => {
-		if (resolvedSsh) {
-			setSshConfig(null);
-			resolvedSsh = null;
-			ctx.ui.setStatus("ssh", undefined);
-		}
-	});
+	pi.on("session_shutdown", () => subagentRegistration?.dispose());
 
-	// Safety net: reset state if the process is terminated or exits unexpectedly.
-	// This prevents orphaned SSH state when Pi crashes or is killed.
-	process.on("SIGTERM", () => {
-		if (resolvedSsh) {
-			setSshConfig(null);
-			resolvedSsh = null;
-		}
-	});
-
-	process.on("beforeExit", () => {
-		if (resolvedSsh) {
-			setSshConfig(null);
-			resolvedSsh = null;
-		}
+	pi.on("tool_call", (event) => {
+		const ssh = getSsh();
+		if (!ssh || !event.toolName.startsWith("subagent")) return;
+		if (subagentFailure) return { block: true, reason: subagentFailure };
+		const reason = adaptSubagentInput(event.input, ssh.remoteCwd, localCwd);
+		if (reason) return { block: true, reason };
 	});
 
 	// Handle user ! commands via SSH
@@ -440,15 +509,9 @@ export default function (pi: ExtensionAPI) {
 		return { operations: createRemoteBashOps(ssh.remote, ssh.remoteCwd, localCwd) };
 	});
 
-	// Replace local cwd with remote cwd in system prompt
-	pi.on("before_agent_start", async (event) => {
+	// Show the remote cwd in the system prompt's <cwd> section
+	pi.on("before_agent_start", (event) => {
 		const ssh = getSsh();
-		if (ssh) {
-			const modified = event.systemPrompt.replace(
-				`Current working directory: ${localCwd}`,
-				`Current working directory: ${ssh.remoteCwd} (via SSH: ${ssh.remote})`,
-			);
-			return { systemPrompt: modified };
-		}
+		if (ssh) event.systemPromptOptions.sections.cwd = `${ssh.remoteCwd} (via SSH: ${ssh.remote})`;
 	});
 }

@@ -68,6 +68,13 @@ When `--ssh` is set, Pi still runs locally, but the built-in tools operate on th
 - `bash` and user `!` commands
 - `grep`, `find`, `ls`
 
+### Subagents over SSH
+
+In SSH mode the `ssh` extension registers itself with `pi-subagents`, so foreground, background and nested children work in the same remote directory as the session that launched them. Children read the target from the `PI_SSH_TARGET` environment variable. Run artifacts such as reports and transcripts stay on the local machine.
+
+- A launch with a different `cwd` or with worktree isolation is blocked, and the model is told how to retry. Name the remote directory in the task instead.
+- `claude-code`, `codex-exec` and `cursor-agent` children are refused, because their CLIs would work on the local machine.
+
 ### `pissh` dotfiles wrapper
 
 My dotfiles include a small convenience wrapper at `~/.dotfiles/bin/pissh`:
